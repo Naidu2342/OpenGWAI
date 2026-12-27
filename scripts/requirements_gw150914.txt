@@ -1,0 +1,12 @@
+# Dependencies for OpenGWAI V2 GW150914 Recovery Pipeline
+# Intended for Google Colab or Linux environments (PyCBC does not natively support Windows).
+#
+# Recommended Colab install:
+#   pip install -q -r scripts/requirements_gw150914.txt
+
+numpy>=1.24,<3
+scipy>=1.10
+h5py>=3.8
+matplotlib>=3.7
+gwosc>=0.7
+pycbc>=2.4
