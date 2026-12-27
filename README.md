@@ -71,9 +71,10 @@ This project is intended for:
 * Confidence Scoring
 * Real-Time Signal Inference
 
-### 🤖 Explainable AI
+### 🤖 Explainable AI (Bring Your Own Key)
 
-* AI-Generated Scientific Explanations
+* Use your own API key from OpenAI, Google Gemini, Hugging Face, Anthropic (Claude), Groq, OpenRouter, DeepSeek, or any custom OpenAI-compatible endpoint (e.g., Ollama, LM Studio, Together AI, Mistral)
+* API keys are kept only in Streamlit session memory and are never saved to disk or history
 * Context-Aware Interpretation
 * Confidence Analysis
 * Signal Characteristic Explanation

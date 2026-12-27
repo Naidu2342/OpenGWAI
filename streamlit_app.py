@@ -22,19 +22,11 @@ from scipy.fft import fft, fftfreq
 
 from keras.models import load_model
 
-from huggingface_hub import InferenceClient
-
-# =====================================================
-# HUGGING FACE CONFIG
-# =====================================================
-
-HF_TOKEN = st.secrets["HF_TOKEN"]
-
-HF_MODEL = "Qwen/Qwen2.5-72B-Instruct"
-
-hf_client = InferenceClient(
-    model=HF_MODEL,
-    token=HF_TOKEN
+from ai_providers import (
+    AIProviderError,
+    CUSTOM_MODEL_OPTION,
+    PROVIDERS,
+    generate_with_provider,
 )
 
 # =====================================================
@@ -342,7 +334,16 @@ def generate_ai_explanation(
     confidence,
     detected,
     fft_scale,
-    max_probability
+    max_probability,
+    dominant_frequency,
+    average_probability,
+    probability_std,
+    peak_position,
+    signal_energy,
+    provider,
+    model_name,
+    api_key,
+    base_url="",
 ):
 
     detector = meta.get(
@@ -364,26 +365,6 @@ def generate_ai_explanation(
         "GRAVITATIONAL WAVE DETECTED"
         if detected else
         "NO GRAVITATIONAL WAVE DETECTED"
-    )
-
-    dominant_frequency = float(
-    xf[np.argmax(yf)]
-    )
-    
-    average_probability = float(
-    np.mean(probabilities)
-    )
-
-    probability_std = float(
-    np.std(probabilities)
-    )
-
-    peak_position = int(
-    positions[np.argmax(probabilities)]
-    )
-
-    signal_energy = float(
-    np.sum(normalized_clean ** 2)
     )
 
     prompt = f"""
@@ -419,18 +400,13 @@ Use short markdown sections. Do not treat CNN confidence as absolute scientific 
 Mention uncertainty realistically.
 Avoid saying “no doubt” or “certain detection”.
 """
-    response = hf_client.chat_completion(
-        messages=[
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
-        max_tokens=8192,
-        temperature=0.5,
+    return generate_with_provider(
+        provider=provider,
+        model=model_name,
+        prompt=prompt,
+        api_key=api_key,
+        base_url=base_url,
     )
-
-    return response.choices[0].message.content
 
 
 # =====================================================
@@ -489,6 +465,126 @@ show_cleaned = st.sidebar.checkbox(
     "Show Noise Reduced Signal",
     value=True
 )
+
+st.sidebar.markdown("---")
+
+st.sidebar.subheader(
+    "🔑 AI Provider Settings (BYOK)"
+)
+
+st.sidebar.caption(
+    "Bring your own API key from any supported provider. "
+    "Keys stay only in this session's memory and are never saved."
+)
+
+provider_names = list(PROVIDERS.keys())
+
+ai_provider = st.sidebar.selectbox(
+    "Provider",
+    provider_names,
+    index=0,
+    help="Choose the AI provider you want to use for explanations."
+)
+
+provider_cfg = PROVIDERS[ai_provider]
+
+preset_models = provider_cfg["models"]
+
+if preset_models:
+
+    model_choice = st.sidebar.selectbox(
+        "Model",
+        preset_models + [CUSTOM_MODEL_OPTION],
+        index=0
+    )
+
+    if model_choice == CUSTOM_MODEL_OPTION:
+
+        saved_custom_models = st.session_state.setdefault("byok_custom_models", {})
+
+        ai_model = st.sidebar.text_input(
+            "Custom Model ID",
+            value=saved_custom_models.get(ai_provider, ""),
+            placeholder="e.g. provider-specific model name"
+        ).strip()
+
+        saved_custom_models[ai_provider] = ai_model
+
+    else:
+
+        ai_model = model_choice
+
+else:
+
+    saved_custom_models = st.session_state.setdefault("byok_custom_models", {})
+
+    ai_model = st.sidebar.text_input(
+        "Model ID",
+        value=saved_custom_models.get(ai_provider, ""),
+        placeholder="e.g. llama3.2, deepseek-chat, gpt-4o-mini"
+    ).strip()
+
+    saved_custom_models[ai_provider] = ai_model
+
+if ai_provider == "Custom (OpenAI-Compatible)":
+
+    ai_base_url = st.sidebar.text_input(
+        "Base URL",
+        value=st.session_state.get("byok_custom_base_url", ""),
+        placeholder="e.g. http://localhost:11434/v1",
+        help="Any OpenAI-compatible API base URL (Ollama, LM Studio, Together, Mistral, xAI, etc.)."
+    ).strip()
+
+    st.session_state["byok_custom_base_url"] = ai_base_url
+
+else:
+
+    ai_base_url = provider_cfg["base_url"] if provider_cfg.get("base_url") else ""
+
+saved_api_keys = st.session_state.setdefault("byok_api_keys", {})
+
+ai_api_key = st.sidebar.text_input(
+    f"{ai_provider} API Key",
+    value=saved_api_keys.get(ai_provider, ""),
+    type="password",
+    placeholder=provider_cfg["key_placeholder"],
+    help=provider_cfg["help"]
+).strip()
+
+saved_api_keys[ai_provider] = ai_api_key
+
+if provider_cfg.get("key_url"):
+
+    st.sidebar.caption(
+        f"[Get a {ai_provider} API key]({provider_cfg['key_url']})"
+    )
+
+needs_key = provider_cfg.get("requires_api_key", True)
+needs_base_url = ai_provider == "Custom (OpenAI-Compatible)"
+
+if needs_key and not ai_api_key:
+
+    st.sidebar.info(
+        "Enter your API key above to enable AI explanations."
+    )
+
+elif needs_base_url and not ai_base_url:
+
+    st.sidebar.info(
+        "Enter your Base URL above to enable AI explanations."
+    )
+
+elif not ai_model:
+
+    st.sidebar.info(
+        "Enter a model ID above to enable AI explanations."
+    )
+
+else:
+
+    st.sidebar.success(
+        f"Ready: {ai_provider} · {ai_model}"
+    )
 
 # =====================================================
 # HOME PAGE
@@ -927,145 +1023,230 @@ elif page == "Upload & Detect":
                 "🧠 AI Scientific Interpretation"
             )
 
+            model_label = ai_model or "Model not set"
+
             st.markdown(
-                "*Powered by Hugging Face · Qwen2.5-72B — Explaining your results in plain English*"
+                f"*Powered by {ai_provider} · `{model_label}` (Bring Your Own Key)*"
             )
 
-            if HF_TOKEN == "YOUR_HF_TOKEN_HERE":
+            dominant_frequency = (
+                float(xf[np.argmax(yf)])
+                if len(yf) > 0 else
+                0.0
+            )
+            average_probability = float(np.mean(probabilities))
+            probability_std = float(np.std(probabilities))
+            peak_position = int(positions[np.argmax(probabilities)])
+            signal_energy = float(np.sum(normalized_clean ** 2))
+            max_prob = float(np.max(probabilities))
+
+            ai_results = st.session_state.setdefault("ai_results", {})
+
+            analysis_key = (
+                uploaded_file.name,
+                uploaded_file.size,
+                round(float(noise_cutoff), 4),
+                fft_scale,
+                bool(detected),
+                round(float(confidence), 6),
+                ai_provider,
+                ai_model,
+                ai_base_url,
+            )
+
+            config_missing = (
+                (needs_key and not ai_api_key)
+                or (needs_base_url and not ai_base_url)
+                or (not ai_model)
+            )
+
+            if config_missing:
+
+                key_hint = (
+                    f" Get a key at: {provider_cfg['key_url']}"
+                    if provider_cfg.get("key_url") else
+                    ""
+                )
 
                 st.warning(
-                    "⚠️ Please set your Hugging Face token in the code to enable AI explanations. "
-                    "Get a free token at: https://huggingface.co/settings/tokens"
+                    f"⚠️ Configure **{ai_provider}** in the sidebar "
+                    f"(API key, model, and Base URL for custom endpoints) "
+                    f"to generate AI explanations.{key_hint}"
                 )
 
             else:
 
-                with st.spinner(
-                    "🤗 Generating AI explanation via Hugging Face..."
-                ):
+                existing_explanation = ai_results.get(analysis_key)
 
-                    try:
+                button_label = (
+                    "🔄 Regenerate AI Explanation"
+                    if existing_explanation else
+                    "✨ Generate AI Explanation"
+                )
 
-                        ai_explanation = generate_ai_explanation(
-                            meta=meta,
-                            confidence=confidence * 100,
-                            detected=detected,
-                            fft_scale=fft_scale,
-                            max_probability=np.max(probabilities)
-                        )
+                generate_clicked = st.button(
+                    button_label,
+                    key="generate_ai_btn"
+                )
 
-                        st.markdown(
-                            ai_explanation
-                        )
+                if generate_clicked:
 
-                        # =========================================
-                        # SAVE ANALYSIS HISTORY
-                        # =========================================
+                    with st.spinner(
+                        f"Generating AI explanation via {ai_provider} ({ai_model})..."
+                    ):
 
-                        analysis_data = {
+                        try:
 
-                            "timestamp": str(datetime.now()),
+                            ai_explanation = generate_ai_explanation(
+                                meta=meta,
+                                confidence=confidence * 100,
+                                detected=detected,
+                                fft_scale=fft_scale,
+                                max_probability=max_prob,
+                                dominant_frequency=dominant_frequency,
+                                average_probability=average_probability,
+                                probability_std=probability_std,
+                                peak_position=peak_position,
+                                signal_energy=signal_energy,
+                                provider=ai_provider,
+                                model_name=ai_model,
+                                api_key=ai_api_key,
+                                base_url=ai_base_url,
+                            )
 
-                            "detector": str(
-                                meta.get(
-                                    "Detector",
-                                    "Unknown"
+                            ai_results[analysis_key] = ai_explanation
+                            existing_explanation = ai_explanation
+
+                            # =========================================
+                            # SAVE ANALYSIS HISTORY (NO API KEY STORED)
+                            # =========================================
+
+                            analysis_data = {
+
+                                "timestamp": str(datetime.now()),
+
+                                "detector": str(
+                                    meta.get(
+                                        "Detector",
+                                        "Unknown"
+                                    )
+                                ),
+
+                                "utc_start": str(
+                                    meta.get(
+                                        "UTCstart",
+                                        "Unknown"
+                                    )
+                                ),
+
+                                "duration": str(
+                                    meta.get(
+                                        "Duration",
+                                        "Unknown"
+                                    )
+                                ),
+
+                                "confidence": float(confidence),
+
+                                "max_probability": max_prob,
+
+                                "interpretation": interpretation,
+
+                                "detected": bool(detected),
+
+                                "dominant_frequency": dominant_frequency,
+
+                                "ai_provider": ai_provider,
+
+                                "ai_model": ai_model,
+
+                                "ai_explanation": ai_explanation
+                            }
+
+                            history_filename = (
+                                f"{datetime.now().timestamp()}.json"
+                            )
+
+                            history_path = os.path.join(
+                                HISTORY_DIR,
+                                history_filename
+                            )
+
+                            with open(
+                                history_path,
+                                "w",
+                                encoding="utf-8"
+                            ) as f:
+
+                                json.dump(
+                                    analysis_data,
+                                    f,
+                                    indent=4
                                 )
-                            ),
 
-                            "utc_start": str(
-                                meta.get(
-                                    "UTCstart",
-                                    "Unknown"
+                        except AIProviderError as ai_err:
+
+                            if ai_err.kind == "rate_limit":
+
+                                st.warning(
+                                    f"⏳ **Rate Limit / Quota Exceeded**\n\n{ai_err.message}"
                                 )
-                            ),
 
-                            "duration": str(
-                                meta.get(
-                                    "Duration",
-                                    "Unknown"
+                            elif ai_err.kind == "auth":
+
+                                key_link = (
+                                    f"\n\nCheck your key at: {provider_cfg['key_url']}"
+                                    if provider_cfg.get("key_url") else
+                                    ""
                                 )
-                            ),
 
-                            "confidence": float(confidence),
-                            
-                            "max_probability": float(
-                                np.max(probabilities)
-                            ),
+                                st.error(
+                                    f"❌ **Authentication Error**\n\n{ai_err.message}{key_link}"
+                                )
 
-                            "interpretation": interpretation,
+                            elif ai_err.kind == "loading":
 
-                            "detected": bool(detected),
+                                st.info(
+                                    f"⏳ **Model Loading / Unavailable**\n\n{ai_err.message}\n\n"
+                                    "Click Generate again in a moment."
+                                )
 
-                            "dominant_frequency": float(
-                                xf[np.argmax(yf)]
-                            ),
+                            elif ai_err.kind == "config":
 
-                            "ai_explanation": ai_explanation
-                        }
+                                st.error(
+                                    f"⚠️ **Configuration Error**\n\n{ai_err.message}"
+                                )
 
-                        history_filename = (
-                            f"{datetime.now().timestamp()}.json"
-                        )
+                            elif ai_err.kind == "network":
 
-                        history_path = os.path.join(
-                            HISTORY_DIR,
-                            history_filename
-                        )
+                                st.error(
+                                    f"🌐 **Connection Error**\n\n{ai_err.message}"
+                                )
 
-                        with open(
-                            history_path,
-                            "w",
-                            encoding="utf-8"
-                        ) as f:
+                            else:
 
-                            json.dump(
-                                analysis_data,
-                                f,
-                                indent=4
-                            )
+                                st.error(
+                                    f"❌ **AI Error:** {ai_err.message}"
+                                )
 
-                    except Exception as ai_err:
-
-                        err_str = str(ai_err)
-
-                        if "429" in err_str or "rate" in err_str.lower() or "too many" in err_str.lower():
-
-                            st.warning(
-                                "⏳ **Hugging Face Rate Limit Hit**\n\n"
-                                "Free tier has been throttled. "
-                                "Wait a moment and click Retry below.\n\n"
-                                "Tip: Upgrade to HF Pro for higher limits → https://huggingface.co/pricing"
-                            )
-
-                        elif "401" in err_str or "unauthorized" in err_str.lower():
-
-                            st.error(
-                                "❌ **Invalid HF Token** — "
-                                "Check your token at https://huggingface.co/settings/tokens "
-                                "and make sure it has **Read** permission."
-                            )
-
-                        elif "503" in err_str or "loading" in err_str.lower():
-
-                            st.info(
-                                "⏳ **Model is Loading** — "
-                                "Hugging Face is warming up the model (first call takes ~30s). "
-                                "Click Retry in a moment."
-                            )
-
-                        else:
+                        except Exception as ai_err:
 
                             st.error(
                                 f"❌ **AI Error:** {ai_err}"
                             )
 
-                        if st.button(
-                            "🔄 Retry AI Explanation",
-                            key="retry_ai"
-                        ):
+                if existing_explanation:
 
-                            st.rerun()
+                    st.markdown(
+                        existing_explanation
+                    )
+
+                else:
+
+                    st.info(
+                        "Click **Generate AI Explanation** when you're ready. "
+                        "Nothing is sent to the AI provider until you click the button."
+                    )
 
         except Exception as e:
 
@@ -1139,6 +1320,13 @@ elif page == "Analysis History":
                     f"Interpretation: "
                     f"{data['interpretation']}"
                 )
+
+                if data.get("ai_provider") or data.get("ai_model"):
+
+                    st.caption(
+                        f"AI Provider: {data.get('ai_provider', 'Unknown')} · "
+                        f"Model: {data.get('ai_model', 'Unknown')}"
+                    )
 
                 st.markdown(
                     data["ai_explanation"]
@@ -1239,7 +1427,20 @@ while suppressing random fluctuations.
 
 ---
 
-# 🤗 AI Scientific Interpretation
+# 🤖 AI Scientific Interpretation (Bring Your Own Key)
+
+You can use your own API key from any supported provider in the sidebar:
+
+- OpenAI
+- Google Gemini
+- Hugging Face
+- Anthropic (Claude)
+- Groq
+- OpenRouter
+- DeepSeek
+- Custom (any OpenAI-compatible endpoint such as Ollama, LM Studio, Together AI, Mistral, xAI, etc.)
+
+Your API key stays only in your current browser session memory and is never saved to disk or analysis history.
 
 The AI explanation system interprets:
 
@@ -1420,6 +1621,6 @@ Scientific gravitational-wave discovery requires:
 - TensorFlow / Keras
 - Plotly
 - SciPy
-- Hugging Face Inference API
+- Bring-Your-Own-Key Multi-Provider AI (OpenAI, Google Gemini, Hugging Face, Anthropic, Groq, OpenRouter, DeepSeek, or Custom OpenAI-Compatible)
 - LIGO Open Data
 """)
