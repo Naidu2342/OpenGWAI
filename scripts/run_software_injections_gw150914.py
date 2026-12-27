@@ -63,6 +63,8 @@ DEFAULT_GW150914_BUFFER_S = 60.0
 DEFAULT_MIN_INJECTION_SPACING_S = 20.0
 
 DEFAULT_SNR_THRESHOLD = 6.0
+DEFAULT_SINGLE_DET_SNR_MIN = 3.5
+DEFAULT_PEAK_MIN_SEPARATION_S = 0.010
 DEFAULT_CLUSTER_WINDOW_S = 0.25
 DEFAULT_MATCH_WINDOW_S = 0.10
 DEFAULT_OUTPUT_DIR = Path("reports/software_injection_validation")
@@ -390,6 +392,126 @@ def compute_optimal_snr_numpy(
     return math.sqrt(max(0.0, snr_sq))
 
 
+def find_local_snr_peaks(
+    times: np.ndarray,
+    snr_abs: np.ndarray,
+    min_height: float = DEFAULT_SINGLE_DET_SNR_MIN,
+    min_separation_s: float = DEFAULT_PEAK_MIN_SEPARATION_S,
+) -> list[tuple[float, float]]:
+    """Find local maxima ``(gps_time, snr_abs)`` with greedy separation suppression.
+
+    Handles exact plateaus cleanly (``>=`` on left, ``>`` on right) and uses
+    deterministic descending-SNR suppression so no duplicate noise ripples
+    within ``min_separation_s`` are emitted.
+    """
+    t_arr = np.asarray(times, dtype=np.float64)
+    s_arr = np.asarray(snr_abs, dtype=np.float64)
+    if t_arr.ndim != 1 or s_arr.ndim != 1 or t_arr.size != s_arr.size:
+        raise rg.ConditioningError("times and snr_abs must be 1D arrays of equal length.")
+    if t_arr.size < 3:
+        return []
+    if not (np.all(np.isfinite(t_arr)) and np.all(np.isfinite(s_arr))):
+        raise rg.ConditioningError("times and snr_abs must contain only finite values.")
+
+    # Strict interior local maxima (handles flat plateaus safely via >= left, > right).
+    is_peak = (
+        (s_arr[1:-1] >= min_height)
+        & (s_arr[1:-1] >= s_arr[:-2])
+        & (s_arr[1:-1] > s_arr[2:])
+    )
+    cand_indices = np.flatnonzero(is_peak) + 1
+    if cand_indices.size == 0:
+        return []
+
+    order = cand_indices[np.argsort(s_arr[cand_indices])[::-1]]
+    kept: list[tuple[float, float]] = []
+    for idx in order:
+        t_val = float(t_arr[idx])
+        if any(abs(t_val - prev_t) < min_separation_s for prev_t, _ in kept):
+            continue
+        kept.append((t_val, float(s_arr[idx])))
+
+    kept.sort(key=lambda pair: pair[0])
+    return kept
+
+
+def pair_coincident_peaks(
+    h1_peaks: list[tuple[float, float]],
+    l1_peaks: list[tuple[float, float]],
+    max_dt_s: float,
+    template_id: str,
+    mass1_solar: float,
+    mass2_solar: float,
+    min_quad_snr: float = DEFAULT_SNR_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Explicit one-to-one causal pairing of H1 and L1 local SNR maxima.
+
+    Pairs peaks only when ``|t_H1 - t_L1| <= max_dt_s`` (physical H1-L1
+    light-travel bound plus documented timing tolerance) and the non-coherent
+    quadrature SNR ``sqrt(H1_SNR^2 + L1_SNR^2) >= min_quad_snr``. Greedily
+    assigns pairs in descending quadrature-SNR order so no detector peak is
+    paired more than once.
+    """
+    if max_dt_s < 0.0 or not math.isfinite(max_dt_s):
+        raise rg.DataValidationError(f"max_dt_s must be finite and >= 0, got {max_dt_s}.")
+
+    candidates: list[tuple[float, int, int]] = []
+    for i, (t_h1, s_h1) in enumerate(h1_peaks):
+        for j, (t_l1, s_l1) in enumerate(l1_peaks):
+            if abs(t_h1 - t_l1) <= max_dt_s:
+                quad = float(math.hypot(s_h1, s_l1))
+                if quad >= min_quad_snr:
+                    candidates.append((quad, i, j))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    used_h1: set[int] = set()
+    used_l1: set[int] = set()
+    paired: list[dict[str, Any]] = []
+
+    for quad, i, j in candidates:
+        if i in used_h1 or j in used_l1:
+            continue
+        used_h1.add(i)
+        used_l1.add(j)
+        t_h1, s_h1 = h1_peaks[i]
+        t_l1, s_l1 = l1_peaks[j]
+        paired.append(
+            {
+                "trigger_mid_gps": 0.5 * (t_h1 + t_l1),
+                "h1_gps": float(t_h1),
+                "l1_gps": float(t_l1),
+                "dt_h1_minus_l1_ms": float((t_h1 - t_l1) * 1000.0),
+                "h1_snr": float(s_h1),
+                "l1_snr": float(s_l1),
+                "coincident_quad_snr": float(quad),
+                "template_id": str(template_id),
+                "mass1_solar": float(mass1_solar),
+                "mass2_solar": float(mass2_solar),
+            }
+        )
+
+    paired.sort(key=lambda tr: tr["trigger_mid_gps"])
+    return paired
+
+
+def cluster_coincident_triggers(
+    triggers: list[dict[str, Any]],
+    cluster_window_s: float = DEFAULT_CLUSTER_WINDOW_S,
+) -> list[dict[str, Any]]:
+    """Cluster duplicate coincident triggers across nearby templates by peak quad SNR."""
+    if not triggers:
+        return []
+    ordered = sorted(triggers, key=lambda tr: float(tr["coincident_quad_snr"]), reverse=True)
+    kept: list[dict[str, Any]] = []
+    for tr in ordered:
+        t_mid = float(tr["trigger_mid_gps"])
+        if any(abs(t_mid - float(prev["trigger_mid_gps"])) <= cluster_window_s for prev in kept):
+            continue
+        kept.append(dict(tr))
+    kept.sort(key=lambda tr: float(tr["trigger_mid_gps"]))
+    return kept
+
+
 def cluster_triggers(
     times: np.ndarray,
     quad_snr: np.ndarray,
@@ -403,39 +525,23 @@ def cluster_triggers(
     threshold: float = DEFAULT_SNR_THRESHOLD,
     cluster_window_s: float = DEFAULT_CLUSTER_WINDOW_S,
 ) -> list[dict[str, Any]]:
-    """Greedy peak clustering of blind coincident triggers across the search window."""
-    if times.size == 0:
-        return []
-    above = np.flatnonzero(quad_snr >= threshold)
-    if above.size == 0:
-        return []
-
-    order = above[np.argsort(quad_snr[above])[::-1]]
-    selected: list[dict[str, Any]] = []
-    used_times: list[float] = []
-
-    for idx in order:
-        t_mid = float(times[idx])
-        if any(abs(t_mid - prev) <= cluster_window_s for prev in used_times):
-            continue
-        used_times.append(t_mid)
-        selected.append(
-            {
-                "trigger_mid_gps": t_mid,
-                "h1_gps": float(h1_gps[idx]),
-                "l1_gps": float(l1_gps[idx]),
-                "dt_h1_minus_l1_ms": float((h1_gps[idx] - l1_gps[idx]) * 1000.0),
-                "h1_snr": float(h1_snr[idx]),
-                "l1_snr": float(l1_snr[idx]),
-                "coincident_quad_snr": float(quad_snr[idx]),
-                "template_id": str(template_ids[idx]),
-                "mass1_solar": float(m1_arr[idx]),
-                "mass2_solar": float(m2_arr[idx]),
-            }
-        )
-
-    selected.sort(key=lambda tr: tr["trigger_mid_gps"])
-    return selected
+    """Backward-compatible helper delegating to ``cluster_coincident_triggers``."""
+    raw = [
+        {
+            "trigger_mid_gps": float(times[idx]),
+            "h1_gps": float(h1_gps[idx]),
+            "l1_gps": float(l1_gps[idx]),
+            "dt_h1_minus_l1_ms": float((h1_gps[idx] - l1_gps[idx]) * 1000.0),
+            "h1_snr": float(h1_snr[idx]),
+            "l1_snr": float(l1_snr[idx]),
+            "coincident_quad_snr": float(quad_snr[idx]),
+            "template_id": str(template_ids[idx]),
+            "mass1_solar": float(m1_arr[idx]),
+            "mass2_solar": float(m2_arr[idx]),
+        }
+        for idx in np.flatnonzero(np.asarray(quad_snr, dtype=np.float64) >= threshold)
+    ]
+    return cluster_coincident_triggers(raw, cluster_window_s=cluster_window_s)
 
 
 def match_recoveries_to_injections(
@@ -680,7 +786,13 @@ def inject_signals_into_noise(
     clean_psds: dict[str, Any],
     logger: logging.Logger,
 ) -> tuple[dict[str, np.ndarray], list[dict[str, Any]], list[tuple[float, float]]]:
-    """Generate, project (F+, Fx, delay), and inject synthetic BBH signals into noise copies."""
+    """Transactionally project (F+, Fx, delay) and inject synthetic BBH signals.
+
+    Creates temporary H1 and L1 array copies per injection and commits both
+    arrays and exclusion windows ONLY after both detector projections,
+    placements, and optimal-SNR calculations succeed. Any failure discards
+    both temporary arrays so neither detector can be partially contaminated.
+    """
     Detector = pycbc_api["Detector"]
     get_td_waveform = pycbc_api["get_td_waveform"]
     dets = {ifo: Detector(ifo) for ifo in ("H1", "L1")}
@@ -691,9 +803,15 @@ def inject_signals_into_noise(
 
     for inj in injections:
         meta = asdict(inj)
-        meta["status"] = "pending"
+        meta["status"] = "failed"
         meta["error_type"] = ""
         meta["error_message"] = ""
+
+        # Temporary per-injection transaction buffers (discarded on any failure).
+        candidate_arrays = {ifo: injected_arrays[ifo].copy() for ifo in ("H1", "L1")}
+        candidate_meta: dict[str, Any] = {}
+        candidate_exclusions: list[tuple[float, float]] = []
+
         try:
             hp, hc = get_td_waveform(
                 approximant=inj.approximant,
@@ -727,8 +845,8 @@ def inject_signals_into_noise(
                 proj = project_polarizations(hp_arr, hc_arr, float(fp), float(fc))
 
                 rec = records[ifo]
-                injected_arrays[ifo] = place_waveform_sub_sample(
-                    strain_arr=injected_arrays[ifo],
+                candidate_arrays[ifo] = place_waveform_sub_sample(
+                    strain_arr=candidate_arrays[ifo],
                     epoch_gps=rec.slice_gps_start,
                     delta_t=rec.delta_t_s,
                     waveform=proj,
@@ -742,19 +860,31 @@ def inject_signals_into_noise(
                 )
                 opt_snrs[ifo] = opt_snr
                 t_dets[ifo] = t_det
-                meta[f"fp_{ifo.lower()}"] = float(fp)
-                meta[f"fc_{ifo.lower()}"] = float(fc)
-                meta[f"tc_{ifo.lower()}_gps"] = float(t_det)
-                meta[f"expected_opt_snr_{ifo.lower()}"] = float(opt_snr)
-                exclusion_windows.append(
+                candidate_meta[f"fp_{ifo.lower()}"] = float(fp)
+                candidate_meta[f"fc_{ifo.lower()}"] = float(fc)
+                candidate_meta[f"tc_{ifo.lower()}_gps"] = float(t_det)
+                candidate_meta[f"time_delay_{ifo.lower()}_s"] = dt_delay
+                candidate_meta[f"expected_opt_snr_{ifo.lower()}"] = float(opt_snr)
+                candidate_exclusions.append(
                     (
                         t_det - DEFAULT_INJECTION_EXCLUSION_PRE_S,
                         t_det + DEFAULT_INJECTION_EXCLUSION_POST_S,
                     )
                 )
 
-            meta["dt_h1_minus_l1_ms"] = float((t_dets["H1"] - t_dets["L1"]) * 1000.0)
-            meta["expected_opt_quad_snr"] = float(math.hypot(opt_snrs["H1"], opt_snrs["L1"]))
+            candidate_meta["waveform_start_time_s"] = wf_start_s
+            # Compute Δt directly from relative delays to avoid float64 cancellation near ~1.13e9 s GPS.
+            candidate_meta["dt_h1_minus_l1_ms"] = float(
+                (candidate_meta["time_delay_h1_s"] - candidate_meta["time_delay_l1_s"]) * 1000.0
+            )
+            candidate_meta["expected_opt_quad_snr"] = float(math.hypot(opt_snrs["H1"], opt_snrs["L1"]))
+
+            # Commit BOTH detectors atomically after both succeeded.
+            injected_arrays = candidate_arrays
+            exclusion_windows.extend(candidate_exclusions)
+            meta.update(candidate_meta)
+            meta["status"] = "injected"
+
             logger.info(
                 "Injected %s (m1=%.1f, m2=%.1f M_sun) at geocenter GPS %.3f | "
                 "Δt(H1-L1)=%+.2f ms | opt SNR H1=%.2f L1=%.2f",
@@ -767,10 +897,16 @@ def inject_signals_into_noise(
                 opt_snrs["L1"],
             )
         except Exception as exc:
+            # Temporary candidate_arrays/candidate_meta are discarded; injected_arrays unchanged.
             meta["status"] = "failed"
             meta["error_type"] = type(exc).__name__
             meta["error_message"] = str(exc)
-            logger.error("Injection failed for %s: %s: %s", inj.injection_id, meta["error_type"], meta["error_message"])
+            logger.error(
+                "Injection failed and rolled back for %s: %s: %s",
+                inj.injection_id,
+                meta["error_type"],
+                meta["error_message"],
+            )
         inj_meta.append(meta)
 
     return injected_arrays, inj_meta, exclusion_windows
@@ -785,29 +921,30 @@ def run_blind_recovery(
     snr_threshold: float,
     cluster_window_s: float,
     logger: logging.Logger,
+    single_det_snr_min: float = DEFAULT_SINGLE_DET_SNR_MIN,
+    min_peak_separation_s: float = DEFAULT_PEAK_MIN_SEPARATION_S,
 ) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray, np.ndarray]:
-    """Blindly search the injected H1/L1 data using an independent fixed template grid.
+    """Blindly search injected H1/L1 data using explicit local-peak pairing.
 
-    Does NOT receive injected masses, sky angles, distances, or injection GPS times.
+    Does NOT receive injected masses, sky angles, distances, or injection GPS
+    times. For each template, finds local maxima independently in H1 and L1
+    using their own GPS sample times, pairs peaks one-to-one strictly within
+    ``|t_H1 - t_L1| <= MAX_H1_L1_LIGHT_TRAVEL_S + timing_tolerance_s``, and
+    clusters duplicate triggers across templates by descending non-coherent
+    quadrature SNR ``sqrt(H1_SNR^2 + L1_SNR^2)``.
     """
     matched_filter = pycbc_api["matched_filter"]
     ref_cond = conditioned_injected["H1"]
     n_samples = len(ref_cond)
     delta_t = float(ref_cond.delta_t)
-    crop_s = base_cfg.snr_crop_s + 1.5
+    max_dt_s = rg.MAX_H1_L1_LIGHT_TRAVEL_S + base_cfg.timing_tolerance_s
+    base_crop_s = base_cfg.snr_crop_s + 1.5
 
-    # Track per-sample max coincident quadrature SNR envelope across the blind grid.
-    sample_times_ref: np.ndarray | None = None
-    best_quad: np.ndarray | None = None
-    best_h1_snr: np.ndarray | None = None
-    best_l1_snr: np.ndarray | None = None
-    best_h1_gps: np.ndarray | None = None
-    best_l1_gps: np.ndarray | None = None
-    best_tid: list[str] | None = None
-    best_m1: np.ndarray | None = None
-    best_m2: np.ndarray | None = None
-
-    max_shift_samples = int(math.ceil((rg.MAX_H1_L1_LIGHT_TRAVEL_S + base_cfg.timing_tolerance_s) / delta_t))
+    all_paired_triggers: list[dict[str, Any]] = []
+    # Track per-sample SNR envelopes strictly for diagnostic visualization.
+    env_times: np.ndarray | None = None
+    h1_env: np.ndarray | None = None
+    l1_env: np.ndarray | None = None
 
     for spec in blind_templates:
         tmpl_cfg = rg.AnalysisConfig(
@@ -833,7 +970,7 @@ def run_blind_recovery(
             spin2z=base_cfg.spin2z,
         )
         template, _dur, start_s, _off = rg.generate_template(tmpl_cfg, n_samples, delta_t, pycbc_api)
-        eff_crop_s = max(crop_s, abs(start_s) + 0.5)
+        eff_crop_s = max(base_crop_s, abs(start_s) + 0.5)
 
         h1_snr_ts = matched_filter(
             template, conditioned_injected["H1"], psd=clean_psds["H1"],
@@ -844,66 +981,62 @@ def run_blind_recovery(
             low_frequency_cutoff=base_cfg.f_lower_hz, high_frequency_cutoff=base_cfg.f_upper_hz,
         ).crop(eff_crop_s, eff_crop_s)
 
-        t_arr = np.asarray(h1_snr_ts.sample_times, dtype=np.float64)
+        # Read each detector's GPS timestamps independently.
+        h1_times = np.asarray(h1_snr_ts.sample_times, dtype=np.float64)
         h1_abs = np.abs(np.asarray(h1_snr_ts, dtype=np.complex128))
+        l1_times = np.asarray(l1_snr_ts.sample_times, dtype=np.float64)
         l1_abs = np.abs(np.asarray(l1_snr_ts, dtype=np.complex128))
 
-        # Maximize L1 SNR within causal light-travel window around each H1 sample.
-        from scipy.ndimage import maximum_filter1d
+        h1_peaks = find_local_snr_peaks(
+            h1_times, h1_abs, min_height=single_det_snr_min, min_separation_s=min_peak_separation_s
+        )
+        l1_peaks = find_local_snr_peaks(
+            l1_times, l1_abs, min_height=single_det_snr_min, min_separation_s=min_peak_separation_s
+        )
+        paired = pair_coincident_peaks(
+            h1_peaks=h1_peaks,
+            l1_peaks=l1_peaks,
+            max_dt_s=max_dt_s,
+            template_id=spec.template_id,
+            mass1_solar=spec.mass1_solar,
+            mass2_solar=spec.mass2_solar,
+            min_quad_snr=snr_threshold,
+        )
+        all_paired_triggers.extend(paired)
 
-        l1_max_win = maximum_filter1d(l1_abs, size=2 * max_shift_samples + 1, mode="nearest")
-        quad_arr = np.hypot(h1_abs, l1_max_win)
-
-        if sample_times_ref is None:
-            sample_times_ref = t_arr
-            best_quad = quad_arr
-            best_h1_snr = h1_abs
-            best_l1_snr = l1_max_win
-            best_h1_gps = t_arr.copy()
-            # Approximate L1 peak GPS within the causal window where quad exceeds threshold
-            best_l1_gps = t_arr.copy()
-            best_tid = [spec.template_id] * t_arr.size
-            best_m1 = np.full(t_arr.size, spec.mass1_solar, dtype=np.float64)
-            best_m2 = np.full(t_arr.size, spec.mass2_solar, dtype=np.float64)
-            init_idx = np.flatnonzero(quad_arr >= snr_threshold)
-            for k in init_idx:
-                lo = max(0, k - max_shift_samples)
-                hi = min(l1_abs.size, k + max_shift_samples + 1)
-                best_l1_gps[k] = t_arr[lo + int(np.argmax(l1_abs[lo:hi]))]
+        # Diagnostic plot envelope: align safely onto common overlapping sample span.
+        if env_times is None:
+            env_times = h1_times.copy()
+            h1_env = h1_abs.copy()
+            l1_env = np.interp(env_times, l1_times, l1_abs, left=0.0, right=0.0)
         else:
-            better = quad_arr > best_quad
-            if np.any(better):
-                best_quad[better] = quad_arr[better]
-                best_h1_snr[better] = h1_abs[better]
-                best_l1_snr[better] = l1_max_win[better]
-                best_h1_gps[better] = t_arr[better]
-                best_m1[better] = spec.mass1_solar
-                best_m2[better] = spec.mass2_solar
-                upd_idx = np.flatnonzero(better)
-                for k in upd_idx:
-                    best_tid[k] = spec.template_id
-                    if quad_arr[k] >= snr_threshold:
-                        lo = max(0, k - max_shift_samples)
-                        hi = min(l1_abs.size, k + max_shift_samples + 1)
-                        best_l1_gps[k] = t_arr[lo + int(np.argmax(l1_abs[lo:hi]))]
+            h1_interp = np.interp(env_times, h1_times, h1_abs, left=0.0, right=0.0)
+            l1_interp = np.interp(env_times, l1_times, l1_abs, left=0.0, right=0.0)
+            h1_env = np.maximum(h1_env, h1_interp)
+            l1_env = np.maximum(l1_env, l1_interp)
 
-        logger.info("Blind template %s (%.1f+%.1f): max quad SNR=%.2f", spec.template_id, spec.mass1_solar, spec.mass2_solar, float(np.max(quad_arr)))
+        max_pair_q = max((tr["coincident_quad_snr"] for tr in paired), default=0.0)
+        logger.info(
+            "Blind template %s (%.1f+%.1f): H1 peaks=%d, L1 peaks=%d, paired=%d, max quad=%.2f",
+            spec.template_id,
+            spec.mass1_solar,
+            spec.mass2_solar,
+            len(h1_peaks),
+            len(l1_peaks),
+            len(paired),
+            max_pair_q,
+        )
 
-    triggers = cluster_triggers(
-        times=sample_times_ref,
-        quad_snr=best_quad,
-        h1_snr=best_h1_snr,
-        l1_snr=best_l1_snr,
-        h1_gps=best_h1_gps,
-        l1_gps=best_l1_gps,
-        template_ids=best_tid,
-        m1_arr=best_m1,
-        m2_arr=best_m2,
-        threshold=snr_threshold,
-        cluster_window_s=cluster_window_s,
+    triggers = cluster_coincident_triggers(all_paired_triggers, cluster_window_s=cluster_window_s)
+    logger.info(
+        "Blind search produced %d raw paired trigger(s), %d clustered trigger(s) >= quad SNR %.1f",
+        len(all_paired_triggers),
+        len(triggers),
+        snr_threshold,
     )
-    logger.info("Blind search found %d clustered trigger(s) >= SNR %.1f", len(triggers), snr_threshold)
-    return triggers, sample_times_ref, best_h1_snr, best_l1_snr
+    if env_times is None or h1_env is None or l1_env is None:
+        raise rg.ConditioningError("Blind recovery produced no template SNR outputs.")
+    return triggers, env_times, h1_env, l1_env
 
 
 # =============================================================================
@@ -1006,7 +1139,7 @@ def generate_injection_plot(
     fig, axes = plt.subplots(2, 1, figsize=(12, 7.2), gridspec_kw={"height_ratios": [1.3, 1.0]})
 
     axes[0].plot(t_rel, h1_snr_env, lw=0.7, color="#1f77b4", alpha=0.85, label="H1 blind max |SNR|")
-    axes[0].plot(t_rel, l1_snr_env, lw=0.7, color="#d62728", alpha=0.75, label="L1 blind max |SNR| (causal win)")
+    axes[0].plot(t_rel, l1_snr_env, lw=0.7, color="#d62728", alpha=0.75, label="L1 blind max |SNR|")
     for r in results:
         t_inj = r["inj_tc_geocenter_gps"] - noise_gps_start
         color = "#2ca02c" if r["status"] == "recovered" else "#ff7f0e"
@@ -1051,6 +1184,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--approximant", type=str, default=rg.DEFAULT_APPROXIMANT)
     p.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p.add_argument("--snr-threshold", type=float, default=DEFAULT_SNR_THRESHOLD)
+    p.add_argument("--single-det-snr-min", type=float, default=DEFAULT_SINGLE_DET_SNR_MIN)
+    p.add_argument("--peak-min-separation", type=float, default=DEFAULT_PEAK_MIN_SEPARATION_S)
     p.add_argument("--cluster-window", type=float, default=DEFAULT_CLUSTER_WINDOW_S)
     p.add_argument("--match-window", type=float, default=DEFAULT_MATCH_WINDOW_S)
     p.add_argument("--gwosc-host", type=str, default=rg.DEFAULT_GWOSC_HOST)
@@ -1148,6 +1283,8 @@ def run_experiment(ns: argparse.Namespace) -> dict[str, Any]:
         snr_threshold=ns.snr_threshold,
         cluster_window_s=ns.cluster_window,
         logger=logger,
+        single_det_snr_min=ns.single_det_snr_min,
+        min_peak_separation_s=ns.peak_min_separation,
     )
 
     results = match_recoveries_to_injections(
@@ -1161,9 +1298,12 @@ def run_experiment(ns: argparse.Namespace) -> dict[str, Any]:
         "gps_end": base_cfg.gps_end,
         "seed": ns.seed,
         "snr_threshold": ns.snr_threshold,
+        "single_det_snr_min": ns.single_det_snr_min,
+        "peak_min_separation_s": ns.peak_min_separation,
         "cluster_window_s": ns.cluster_window,
         "match_window_s": ns.match_window,
         "exclusion_windows_gps": ex_windows,
+        "detector_exclusion_windows_gps": _exact_ex,
         "blind_m1_grid": list(BLIND_M1_GRID),
         "blind_m2_grid": list(BLIND_M2_GRID),
         "blind_template_count": len(blind_templates),
