@@ -18,10 +18,19 @@ Run the following cells in a fresh Colab notebook:
 # 2. Install PyCBC, GWOSC, and scientific dependencies
 !pip install -q -r scripts/requirements_gw150914.txt
 
-# 3. Run the GW150914 recovery pipeline
-!python scripts/recover_gw150914.py
+# 3. Run the preserved baseline (36 + 29 M_sun, mass frame intentionally unspecified)
+!python scripts/recover_gw150914.py --output-dir reports/gw150914_recovery
 
-# 4. Run validation unit tests
+# 4. Run the illustrative detector-frame comparison (36 + 29 M_sun source, z=0.09 -> 39.24 + 31.61 M_sun)
+#    Reuses the exact same cached GWOSC data, GPS window, conditioning, PSD, approximant, and search settings.
+!python scripts/recover_gw150914.py \
+  --mass-frame source \
+  --mass1 36.0 \
+  --mass2 29.0 \
+  --redshift 0.09 \
+  --output-dir reports/gw150914_recovery_detector_frame
+
+# 5. Run validation unit tests
 !python -m unittest discover -s tests -v
 ```
 
@@ -58,11 +67,16 @@ python scripts/recover_gw150914.py \
   --approximant SEOBNRv4_opt \
   --mass1 36.0 \
   --mass2 29.0 \
+  --mass-frame unspecified \
   --spin1z 0.0 \
   --spin2z 0.0 \
   --output-dir reports/gw150914_recovery \
   --cache-dir data/gwosc_cache
 ```
+
+For explicit source-to-detector conversion (`m_detector = m_source * (1 + z)`), pass `--mass-frame source --redshift 0.09`. When `--output-dir` is omitted, baseline (`unspecified`) runs default to `reports/gw150914_recovery`, while explicit `source`/`detector` runs default to `reports/gw150914_recovery_detector_frame` so previous results are not overwritten.
+
+> **Illustrative Assumption Note:** The comparison values `m1_source=36.0 M☉`, `m2_source=29.0 M☉`, and `z=0.09` (`39.24 + 31.61 M☉` detector-frame) are illustrative assumptions, **not** authoritative posterior estimates for GW150914. The original `36 + 29 M☉` baseline mass-frame convention was not documented and is intentionally kept as `unspecified`.
 
 Use `--local-h1` and `--local-l1` with `--skip-download` for offline runs against archived GWOSC HDF5 files.
 

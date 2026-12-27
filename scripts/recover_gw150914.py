@@ -59,11 +59,16 @@ TIMING_TOLERANCE_S = 0.005
 # (t_H1 - t_L1 ≈ +0.0069 s; Abbott et al., PRL 116, 061102, 2016).
 PUBLISHED_DT_H1_MINUS_L1_S = 0.0069
 
-# Baseline template defaults from Abbott et al. (2016), PRL 116, 061102.
-# Fixed prior literature values are used rather than tuning parameters to maximize SNR.
+# Baseline template defaults preserved from the original V2 configuration.
+# Note: the original baseline mass-frame convention was not documented and is
+# intentionally not retroactively labeled as source-frame or detector-frame.
 DEFAULT_APPROXIMANT = "SEOBNRv4_opt"
 DEFAULT_MASS1_SOLAR = 36.0
 DEFAULT_MASS2_SOLAR = 29.0
+DEFAULT_MASS_FRAME = "unspecified"
+VALID_MASS_FRAMES: tuple[str, ...] = ("unspecified", "detector", "source")
+MASS_CONVERSION_FORMULA = "m_detector = m_source * (1 + z)"
+ILLUSTRATIVE_REDSHIFT = 0.09  # Illustrative assumption only; NOT an authoritative GW150914 posterior
 DEFAULT_SPIN1Z = 0.0
 DEFAULT_SPIN2Z = 0.0
 
@@ -80,6 +85,7 @@ DEFAULT_STRAIN_CROP_S = 2.0
 DEFAULT_SNR_CROP_S = 4.0
 DEFAULT_GWOSC_HOST = "https://gwosc.org"
 DEFAULT_OUTPUT_DIR = Path("reports/gw150914_recovery")
+DEFAULT_DETECTOR_FRAME_OUTPUT_DIR = Path("reports/gw150914_recovery_detector_frame")
 DEFAULT_CACHE_DIR = Path("data/gwosc_cache")
 MAX_ZERO_FRACTION = 0.01
 REQUEST_TIMEOUT_S = 120
@@ -131,6 +137,8 @@ class AnalysisConfig:
     approximant: str = DEFAULT_APPROXIMANT
     mass1_solar: float = DEFAULT_MASS1_SOLAR
     mass2_solar: float = DEFAULT_MASS2_SOLAR
+    mass_frame: str = DEFAULT_MASS_FRAME
+    redshift: float | None = None
     spin1z: float = DEFAULT_SPIN1Z
     spin2z: float = DEFAULT_SPIN2Z
     event_search_window_s: float = 0.5
@@ -440,16 +448,129 @@ def validate_config(cfg: AnalysisConfig) -> None:
     if cfg.psd_avg_method not in ("median", "mean", "median-mean"):
         raise ConditioningError(f"Unsupported PSD avg_method: {cfg.psd_avg_method}")
 
-    # Waveform parameter validation
+    # Mass-frame resolution and waveform parameter validation
+    mass_info = resolve_template_masses(cfg)
     validate_waveform_params(
         approximant=cfg.approximant,
-        mass1=cfg.mass1_solar,
-        mass2=cfg.mass2_solar,
+        mass1=mass_info["template_mass1_solar"],
+        mass2=mass_info["template_mass2_solar"],
         spin1z=cfg.spin1z,
         spin2z=cfg.spin2z,
         f_lower=f_lower_hz,
         f_upper=f_upper_hz,
     )
+
+
+def convert_source_to_detector_masses(
+    mass1_source: float,
+    mass2_source: float,
+    redshift: float,
+) -> tuple[float, float]:
+    """Convert source-frame component masses to detector-frame masses.
+
+    Uses ``m_detector = m_source * (1 + z)``.
+    """
+    m1_src = _require_finite_number("mass1_source", mass1_source, WaveformError)
+    m2_src = _require_finite_number("mass2_source", mass2_source, WaveformError)
+    z = _require_finite_number("redshift", redshift, WaveformError)
+    if m1_src <= 0.0 or m2_src <= 0.0:
+        raise WaveformError(f"Source masses must be > 0 (got m1={m1_src}, m2={m2_src}).")
+    if m1_src < m2_src:
+        raise WaveformError(
+            f"Convention requires mass1_source >= mass2_source (got m1={m1_src}, m2={m2_src})."
+        )
+    if z < 0.0:
+        raise WaveformError(f"Redshift must be >= 0 (got z={z}).")
+
+    m1_det = float(m1_src * (1.0 + z))
+    m2_det = float(m2_src * (1.0 + z))
+    if not (math.isfinite(m1_det) and math.isfinite(m2_det)):
+        raise WaveformError("Converted detector-frame masses are not finite.")
+    return m1_det, m2_det
+
+
+def resolve_template_masses(cfg: AnalysisConfig) -> dict[str, Any]:
+    """Resolve mass-frame metadata and effective masses passed to PyCBC."""
+    if cfg.mass_frame not in VALID_MASS_FRAMES:
+        raise WaveformError(
+            f"Invalid mass_frame {cfg.mass_frame!r}. Must be one of {VALID_MASS_FRAMES}."
+        )
+    m1_in = _require_finite_number("mass1_solar", cfg.mass1_solar, WaveformError)
+    m2_in = _require_finite_number("mass2_solar", cfg.mass2_solar, WaveformError)
+    if m1_in <= 0.0 or m2_in <= 0.0:
+        raise WaveformError(f"Component masses must be > 0 (got m1={m1_in}, m2={m2_in}).")
+    if m1_in < m2_in:
+        raise WaveformError(
+            f"Convention requires mass1 >= mass2 (got mass1={m1_in}, mass2={m2_in})."
+        )
+
+    if cfg.mass_frame == "source":
+        if cfg.redshift is None:
+            raise WaveformError("redshift must be provided when mass_frame='source'.")
+        z = _require_finite_number("redshift", cfg.redshift, WaveformError)
+        m1_det, m2_det = convert_source_to_detector_masses(m1_in, m2_in, z)
+        return {
+            "mass_frame": "source",
+            "input_mass1_solar": m1_in,
+            "input_mass2_solar": m2_in,
+            "source_mass1_solar": m1_in,
+            "source_mass2_solar": m2_in,
+            "assumed_redshift": z,
+            "conversion_formula": MASS_CONVERSION_FORMULA,
+            "detector_mass1_solar": m1_det,
+            "detector_mass2_solar": m2_det,
+            "template_mass1_solar": m1_det,
+            "template_mass2_solar": m2_det,
+            "note": (
+                "Input source-frame masses were converted to detector-frame masses using "
+                "m_detector = m_source * (1 + z). The supplied source masses and redshift "
+                "are illustrative assumptions, NOT authoritative posterior estimates for GW150914."
+            ),
+        }
+
+    if cfg.redshift is not None:
+        raise WaveformError(
+            f"redshift must only be specified when mass_frame='source' "
+            f"(got mass_frame={cfg.mass_frame!r})."
+        )
+
+    if cfg.mass_frame == "detector":
+        return {
+            "mass_frame": "detector",
+            "input_mass1_solar": m1_in,
+            "input_mass2_solar": m2_in,
+            "source_mass1_solar": None,
+            "source_mass2_solar": None,
+            "assumed_redshift": None,
+            "conversion_formula": None,
+            "detector_mass1_solar": m1_in,
+            "detector_mass2_solar": m2_in,
+            "template_mass1_solar": m1_in,
+            "template_mass2_solar": m2_in,
+            "note": (
+                "Input masses were explicitly marked as detector-frame masses and passed "
+                "directly to PyCBC without redshift scaling."
+            ),
+        }
+
+    return {
+        "mass_frame": "unspecified",
+        "input_mass1_solar": m1_in,
+        "input_mass2_solar": m2_in,
+        "source_mass1_solar": None,
+        "source_mass2_solar": None,
+        "assumed_redshift": None,
+        "conversion_formula": None,
+        "detector_mass1_solar": None,
+        "detector_mass2_solar": None,
+        "template_mass1_solar": m1_in,
+        "template_mass2_solar": m2_in,
+        "note": (
+            "Original preserved baseline (36 + 29 M_sun default). Its original mass-frame "
+            "convention was not documented and is intentionally not retroactively labeled "
+            "as source-frame or detector-frame."
+        ),
+    }
 
 
 def validate_waveform_params(
@@ -1105,11 +1226,14 @@ def generate_template(
 ) -> tuple[Any, float, float, float]:
     """Generate and time-align a compact-binary waveform template using PyCBC."""
     get_td_waveform = pycbc_api["get_td_waveform"]
+    mass_info = resolve_template_masses(cfg)
+    tmpl_m1 = mass_info["template_mass1_solar"]
+    tmpl_m2 = mass_info["template_mass2_solar"]
     try:
         hp, _hc = get_td_waveform(
             approximant=cfg.approximant,
-            mass1=cfg.mass1_solar,
-            mass2=cfg.mass2_solar,
+            mass1=tmpl_m1,
+            mass2=tmpl_m2,
             spin1z=cfg.spin1z,
             spin2z=cfg.spin2z,
             delta_t=delta_t,
@@ -1118,7 +1242,8 @@ def generate_template(
     except Exception as exc:
         raise WaveformError(
             f"Failed to generate waveform '{cfg.approximant}' "
-            f"(m1={cfg.mass1_solar}, m2={cfg.mass2_solar}, f_lower={cfg.f_lower_hz}): {exc}"
+            f"(m1={tmpl_m1}, m2={tmpl_m2}, frame={mass_info['mass_frame']}, "
+            f"f_lower={cfg.f_lower_hz}): {exc}"
         ) from exc
 
     template_duration_s = float(hp.duration)
@@ -1226,15 +1351,32 @@ def analyze_detector(
         f_upper_hz=cfg.f_upper_hz,
     )
 
-    logger.info(
-        "[%s] Generating template: %s (m1=%.1f, m2=%.1f M_sun, chi1z=%.2f, chi2z=%.2f)",
-        detector,
-        cfg.approximant,
-        cfg.mass1_solar,
-        cfg.mass2_solar,
-        cfg.spin1z,
-        cfg.spin2z,
-    )
+    mass_info = resolve_template_masses(cfg)
+    if mass_info["mass_frame"] == "source":
+        logger.info(
+            "[%s] Generating template: %s (source m1=%.2f, m2=%.2f M_sun, z=%.4f -> "
+            "detector m1=%.2f, m2=%.2f M_sun, chi1z=%.2f, chi2z=%.2f)",
+            detector,
+            cfg.approximant,
+            mass_info["source_mass1_solar"],
+            mass_info["source_mass2_solar"],
+            mass_info["assumed_redshift"],
+            mass_info["detector_mass1_solar"],
+            mass_info["detector_mass2_solar"],
+            cfg.spin1z,
+            cfg.spin2z,
+        )
+    else:
+        logger.info(
+            "[%s] Generating template: %s (frame=%s, m1=%.2f, m2=%.2f M_sun, chi1z=%.2f, chi2z=%.2f)",
+            detector,
+            cfg.approximant,
+            mass_info["mass_frame"],
+            mass_info["template_mass1_solar"],
+            mass_info["template_mass2_solar"],
+            cfg.spin1z,
+            cfg.spin2z,
+        )
     template, tmpl_duration_s, tmpl_start_time_s, tmpl_peak_offset_ms = generate_template(
         cfg=cfg,
         target_length=len(conditioned),
@@ -1475,9 +1617,19 @@ def generate_figures(
         ax2.legend(loc="upper right")
         _style_axis(ax2)
 
+        mass_info = resolve_template_masses(cfg)
+        if mass_info["mass_frame"] == "source":
+            mass_desc = (
+                f"det m1={mass_info['detector_mass1_solar']:.2f} M☉, "
+                f"m2={mass_info['detector_mass2_solar']:.2f} M☉ from z={mass_info['assumed_redshift']}"
+            )
+        else:
+            mass_desc = (
+                f"m1={mass_info['template_mass1_solar']:.2f} M☉, "
+                f"m2={mass_info['template_mass2_solar']:.2f} M☉, frame={mass_info['mass_frame']}"
+            )
         fig.suptitle(
-            f"{EVENT_NAME} — {det} Matched-Filter SNR ({cfg.approximant}, "
-            f"m1={cfg.mass1_solar:.1f} M☉, m2={cfg.mass2_solar:.1f} M☉)",
+            f"{EVENT_NAME} — {det} Matched-Filter SNR ({cfg.approximant}, {mass_desc})",
             y=1.02,
             fontweight="bold",
         )
@@ -1624,6 +1776,7 @@ def build_results_payload(
         and analyses["L1"].global_peak_matches_event_window
     )
 
+    mass_info = resolve_template_masses(cfg)
     return {
         "event_name": cfg.event_name,
         "reference_gps": cfg.reference_gps,
@@ -1650,14 +1803,20 @@ def build_results_payload(
         ),
         "template": {
             "approximant": cfg.approximant,
-            "mass1_solar": cfg.mass1_solar,
-            "mass2_solar": cfg.mass2_solar,
+            "mass1_solar": mass_info["template_mass1_solar"],
+            "mass2_solar": mass_info["template_mass2_solar"],
+            "mass_frame": mass_info["mass_frame"],
+            "input_mass1_solar": mass_info["input_mass1_solar"],
+            "input_mass2_solar": mass_info["input_mass2_solar"],
+            "source_mass1_solar": mass_info["source_mass1_solar"],
+            "source_mass2_solar": mass_info["source_mass2_solar"],
+            "assumed_redshift": mass_info["assumed_redshift"],
+            "conversion_formula": mass_info["conversion_formula"],
+            "detector_mass1_solar": mass_info["detector_mass1_solar"],
+            "detector_mass2_solar": mass_info["detector_mass2_solar"],
             "spin1z": cfg.spin1z,
             "spin2z": cfg.spin2z,
-            "selection_basis": (
-                "Fixed literature baseline parameters (Abbott et al. 2016, PRL 116, 061102; "
-                "zero aligned spins) chosen prior to running matched filtering, not tuned on this data."
-            ),
+            "selection_basis": mass_info["note"],
         },
         "conditioning": {
             "highpass_hz": cfg.highpass_hz,
@@ -1715,6 +1874,7 @@ def build_metadata_payload(
         "git_commit": get_git_commit(),
         "package_versions": get_package_versions(),
         "command_line": sys.argv,
+        "mass_conversion": resolve_template_masses(cfg),
         "configuration": asdict(cfg),
         "data_sources": sources,
     }
@@ -1757,12 +1917,26 @@ def render_recovery_report(results: dict[str, Any], metadata: dict[str, Any]) ->
         f"- **Published Reference Δt (H1 − L1, Abbott et al. 2016):** `+{tm['published_ref_dt_h1_minus_l1_ms']:.1f} ms`",
         f"- **Dual-Detector Compatibility Assessment:** `{'Timing & event-window peak compatible' if results['compatible_dual_detector_response'] else 'Requires review'}` ({results['compatibility_scope_note']})",
         "",
-        "## 2. Template & Conditioning Parameters",
+        "## 2. Template, Mass-Frame & Conditioning Parameters",
         "",
         f"- **Approximant:** `{tpl['approximant']}`",
-        f"- **Masses:** `m1 = {tpl['mass1_solar']:.2f} M☉`, `m2 = {tpl['mass2_solar']:.2f} M☉`",
+        f"- **Mass-Frame Convention:** `{tpl['mass_frame']}`",
+        f"- **Input Masses:** `m1 = {tpl['input_mass1_solar']:.2f} M☉`, `m2 = {tpl['input_mass2_solar']:.2f} M☉`",
+        f"- **Source-Frame Masses:** `m1 = {tpl['source_mass1_solar']:.2f} M☉`, `m2 = {tpl['source_mass2_solar']:.2f} M☉`"
+        if tpl["source_mass1_solar"] is not None
+        else "- **Source-Frame Masses:** `not assigned`",
+        f"- **Assumed Redshift (z):** `{tpl['assumed_redshift']:.4f}` *(illustrative assumption, not authoritative posterior estimate)*"
+        if tpl["assumed_redshift"] is not None
+        else "- **Assumed Redshift (z):** `none`",
+        f"- **Conversion Formula:** `{tpl['conversion_formula']}`"
+        if tpl["conversion_formula"] is not None
+        else "- **Conversion Formula:** `none`",
+        f"- **Converted / Effective Detector-Frame Masses:** `m1 = {tpl['detector_mass1_solar']:.2f} M☉`, `m2 = {tpl['detector_mass2_solar']:.2f} M☉`"
+        if tpl["detector_mass1_solar"] is not None
+        else f"- **Effective Template Masses Passed to PyCBC:** `m1 = {tpl['mass1_solar']:.2f} M☉`, `m2 = {tpl['mass2_solar']:.2f} M☉` *(original mass frame unspecified)*",
         f"- **Aligned Spins:** `χ1z = {tpl['spin1z']:.2f}`, `χ2z = {tpl['spin2z']:.2f}`",
-        f"- **Selection Basis:** {tpl['selection_basis']}",
+        f"- **Selection Basis / Note:** {tpl['selection_basis']}",
+        f"- **Comparison Context:** Running `--mass-frame unspecified` (default `reports/gw150914_recovery`) preserves the original `36 + 29 M☉` baseline without retroactively assigning a frame. Running `--mass-frame source --redshift 0.09` (default `reports/gw150914_recovery_detector_frame`) scales the same `36 + 29 M☉` input to `39.24 + 31.61 M☉` under identical GWOSC data, GPS window, conditioning, PSD estimation, approximant, and search settings for controlled comparison.",
         f"- **Highpass FIR:** `{cond['highpass_hz']:.1f} Hz`, order `{cond['highpass_order']}`",
         f"- **Matched-Filter Band:** `{cond['f_lower_hz']:.1f} – {cond['f_upper_hz']:.1f} Hz`",
         f"- **Welch PSD:** `seg_len = {cond['psd_seg_len_s']:.1f} s`, `stride = {cond['psd_seg_stride_s']:.1f} s`, `avg = {cond['psd_avg_method']}`, `max_filter = {cond['psd_max_filter_s']:.1f} s`",
@@ -1788,7 +1962,7 @@ def render_recovery_report(results: dict[str, Any], metadata: dict[str, Any]) ->
             "## 4. Interpretation of Timing & SNR Deviations",
             "",
             "- **Detector arrival-time difference:** Gravitational waves arrive at L1 and H1 at different GPS times depending on sky location; identical peak timestamps are not expected.",
-            "- **Template mismatch:** Using fixed zero-spin baseline masses (instead of full Bayesian parameter estimation over detector-frame masses, spins, inclination, and precession) causes slight SNR reduction and sub-millisecond timing offsets.",
+            "- **Template mismatch:** Using fixed zero-spin template masses (instead of full Bayesian parameter estimation over masses, spins, inclination, and precession) causes slight SNR reduction and sub-millisecond timing offsets.",
             "- **PSD variance & conditioning:** Finite-duration Welch PSD estimation and inverse-spectrum truncation introduce small variance relative to an ideal stationary noise curve.",
             "- **Calibration & detector noise:** Real strain calibration uncertainties and non-Gaussian background noise affect recovered peak times and amplitudes.",
             "",
@@ -1812,9 +1986,11 @@ def write_outputs(
     logger: logging.Logger,
 ) -> None:
     """Write config.json, results.json, metadata.json, and recovery_report.md."""
+    mass_info = resolve_template_masses(cfg)
     config_payload = asdict(cfg)
     config_payload["gps_start"] = cfg.gps_start
     config_payload["gps_end"] = cfg.gps_end
+    config_payload["mass_conversion"] = mass_info
 
     results = build_results_payload(analyses, timing, cfg, figure_files)
     metadata = build_metadata_payload(analyses, cfg)
@@ -1858,18 +2034,45 @@ def parse_args(argv: list[str] | None = None) -> AnalysisConfig:
     parser.add_argument("--approximant", type=str, default=DEFAULT_APPROXIMANT)
     parser.add_argument("--mass1", type=float, default=DEFAULT_MASS1_SOLAR)
     parser.add_argument("--mass2", type=float, default=DEFAULT_MASS2_SOLAR)
+    parser.add_argument(
+        "--mass-frame",
+        choices=VALID_MASS_FRAMES,
+        default=DEFAULT_MASS_FRAME,
+        help="Mass-frame convention for --mass1/--mass2 ('unspecified' preserves original baseline).",
+    )
+    parser.add_argument(
+        "--redshift",
+        type=float,
+        default=None,
+        help="Assumed redshift z for source-to-detector conversion (required only when --mass-frame source).",
+    )
     parser.add_argument("--spin1z", type=float, default=DEFAULT_SPIN1Z)
     parser.add_argument("--spin2z", type=float, default=DEFAULT_SPIN2Z)
     parser.add_argument("--event-search-window", type=float, default=0.5)
     parser.add_argument("--timing-tolerance", type=float, default=TIMING_TOLERANCE_S)
     parser.add_argument("--gwosc-host", type=str, default=DEFAULT_GWOSC_HOST)
-    parser.add_argument("--output-dir", type=str, default=str(DEFAULT_OUTPUT_DIR))
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help=(
+            "Output directory. Defaults to reports/gw150914_recovery for 'unspecified' "
+            "baseline and reports/gw150914_recovery_detector_frame for explicit 'source'/'detector' runs."
+        ),
+    )
     parser.add_argument("--cache-dir", type=str, default=str(DEFAULT_CACHE_DIR))
     parser.add_argument("--local-h1", type=str, default=None, help="Optional local GWOSC HDF5 path for H1")
     parser.add_argument("--local-l1", type=str, default=None, help="Optional local GWOSC HDF5 path for L1")
     parser.add_argument("--skip-download", action="store_true", help="Fail instead of querying/downloading GWOSC")
 
     ns = parser.parse_args(argv)
+    if ns.output_dir is not None:
+        output_dir = ns.output_dir
+    elif ns.mass_frame == DEFAULT_MASS_FRAME:
+        output_dir = str(DEFAULT_OUTPUT_DIR)
+    else:
+        output_dir = str(DEFAULT_DETECTOR_FRAME_OUTPUT_DIR)
+
     return AnalysisConfig(
         reference_gps=ns.reference_gps,
         sample_rate=ns.sample_rate,
@@ -1887,12 +2090,14 @@ def parse_args(argv: list[str] | None = None) -> AnalysisConfig:
         approximant=ns.approximant,
         mass1_solar=ns.mass1,
         mass2_solar=ns.mass2,
+        mass_frame=ns.mass_frame,
+        redshift=ns.redshift,
         spin1z=ns.spin1z,
         spin2z=ns.spin2z,
         event_search_window_s=ns.event_search_window,
         timing_tolerance_s=ns.timing_tolerance,
         gwosc_host=ns.gwosc_host,
-        output_dir=ns.output_dir,
+        output_dir=output_dir,
         cache_dir=ns.cache_dir,
         local_h1=ns.local_h1,
         local_l1=ns.local_l1,

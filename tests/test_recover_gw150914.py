@@ -738,5 +738,147 @@ class TestFinalPreExecutionValidation(unittest.TestCase):
             rg.compute_whitened_array_numpy(**{**base, "strain_f": huge_sf, "psd_vals": tiny_psd})
 
 
+class TestMassFrameConversion(unittest.TestCase):
+    """Tests for explicit source-frame to detector-frame mass conversion."""
+
+    def test_source_to_detector_conversion_gw150914_illustrative(self) -> None:
+        m1_det, m2_det = rg.convert_source_to_detector_masses(36.0, 29.0, 0.09)
+        self.assertAlmostEqual(m1_det, 39.24, places=10)
+        self.assertAlmostEqual(m2_det, 31.61, places=10)
+
+    def test_zero_redshift_preserves_masses(self) -> None:
+        m1_det, m2_det = rg.convert_source_to_detector_masses(36.0, 29.0, 0.0)
+        self.assertAlmostEqual(m1_det, 36.0, places=12)
+        self.assertAlmostEqual(m2_det, 29.0, places=12)
+
+    def test_negative_and_zero_masses_rejected(self) -> None:
+        for m1, m2 in ((-36.0, 29.0), (36.0, -29.0), (0.0, 29.0), (36.0, 0.0)):
+            with self.subTest(m1=m1, m2=m2):
+                with self.assertRaises(rg.WaveformError):
+                    rg.convert_source_to_detector_masses(m1, m2, 0.09)
+
+    def test_invalid_redshift_rejected(self) -> None:
+        for bad_z in (-0.01, -1.0, True, False, "0.09"):
+            with self.subTest(redshift=bad_z):
+                with self.assertRaises(rg.WaveformError):
+                    rg.convert_source_to_detector_masses(36.0, 29.0, bad_z)  # type: ignore[arg-type]
+
+    def test_nan_and_inf_mass_and_redshift_rejected(self) -> None:
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=bad_val):
+                with self.assertRaises(rg.WaveformError):
+                    rg.convert_source_to_detector_masses(bad_val, 29.0, 0.09)
+                with self.assertRaises(rg.WaveformError):
+                    rg.convert_source_to_detector_masses(36.0, bad_val, 0.09)
+                with self.assertRaises(rg.WaveformError):
+                    rg.convert_source_to_detector_masses(36.0, 29.0, bad_val)
+
+    def test_baseline_unspecified_frame_not_retroactively_labeled(self) -> None:
+        cfg = rg.parse_args([])
+        info = rg.resolve_template_masses(cfg)
+        self.assertEqual(cfg.mass_frame, "unspecified")
+        self.assertIsNone(cfg.redshift)
+        self.assertIsNone(info["source_mass1_solar"])
+        self.assertIsNone(info["detector_mass1_solar"])
+        self.assertAlmostEqual(info["template_mass1_solar"], 36.0, places=12)
+        self.assertAlmostEqual(info["template_mass2_solar"], 29.0, places=12)
+        self.assertEqual(cfg.output_dir, str(rg.DEFAULT_OUTPUT_DIR))
+
+    def test_source_frame_cli_defaults_to_separate_output_dir(self) -> None:
+        cfg = rg.parse_args(["--mass-frame", "source", "--redshift", "0.09"])
+        rg.validate_config(cfg)
+        info = rg.resolve_template_masses(cfg)
+        self.assertEqual(info["mass_frame"], "source")
+        self.assertEqual(info["conversion_formula"], "m_detector = m_source * (1 + z)")
+        self.assertAlmostEqual(info["source_mass1_solar"], 36.0, places=12)
+        self.assertAlmostEqual(info["source_mass2_solar"], 29.0, places=12)
+        self.assertAlmostEqual(info["assumed_redshift"], 0.09, places=12)
+        self.assertAlmostEqual(info["detector_mass1_solar"], 39.24, places=10)
+        self.assertAlmostEqual(info["detector_mass2_solar"], 31.61, places=10)
+        self.assertEqual(cfg.output_dir, str(rg.DEFAULT_DETECTOR_FRAME_OUTPUT_DIR))
+        self.assertNotEqual(cfg.output_dir, str(rg.DEFAULT_OUTPUT_DIR))
+
+    def test_redshift_validation_against_mass_frame(self) -> None:
+        with self.assertRaises(rg.WaveformError):
+            rg.validate_config(rg.AnalysisConfig(mass_frame="source", redshift=None))
+        with self.assertRaises(rg.WaveformError):
+            rg.validate_config(rg.AnalysisConfig(mass_frame="unspecified", redshift=0.09))
+        with self.assertRaises(rg.WaveformError):
+            rg.validate_config(rg.AnalysisConfig(mass_frame="detector", redshift=0.09))
+        with self.assertRaises(rg.WaveformError):
+            rg.validate_config(rg.AnalysisConfig(mass_frame="invalid"))  # type: ignore[arg-type]
+
+    def test_report_and_results_include_mass_frame_metadata(self) -> None:
+        cfg = rg.parse_args(["--mass-frame", "source", "--redshift", "0.09"])
+        rec = rg.DetectorRecord(
+            detector="H1",
+            source_url="local://synthetic",
+            local_path="synthetic.hdf5",
+            sha256="0" * 64,
+            file_size_bytes=1,
+            acquired_at_utc="2026-01-01T00:00:00+00:00",
+            from_cache=True,
+            file_gps_start=cfg.gps_start,
+            file_duration_s=cfg.duration_s,
+            file_sample_rate_hz=4096.0,
+            requested_gps_start=cfg.gps_start,
+            requested_gps_end=cfg.gps_end,
+            slice_gps_start=cfg.gps_start,
+            slice_gps_end=cfg.gps_end,
+            grid_snap_offset_s=0.0,
+            utc_start="2015-09-14T09:50:00",
+            raw_strain=np.zeros(16),
+            sample_rate_hz=4096.0,
+            delta_t_s=1.0 / 4096.0,
+            dq_summary={"present": False},
+            validation_stats={},
+        )
+        analyses = {
+            det: rg.DetectorAnalysis(
+                detector=det,
+                record=rec,
+                conditioned_strain=None,
+                whitened_times=np.zeros(1),
+                whitened_strain=np.zeros(1),
+                psd_freqs=np.array([20.0, 100.0]),
+                psd_values=np.array([1e-46, 1e-46]),
+                snr_times=np.array([cfg.reference_gps]),
+                snr_abs=np.array([1.0]),
+                global_complex_snr_peak=complex(1.0, 0.0),
+                event_window_complex_snr_peak=complex(1.0, 0.0),
+                peak_gps=cfg.reference_gps,
+                peak_snr=1.0,
+                peak_rel_to_ref_s=0.0,
+                event_window_peak_gps=cfg.reference_gps,
+                event_window_peak_snr=1.0,
+                event_window_rel_to_ref_s=0.0,
+                global_peak_matches_event_window=True,
+                template_duration_s=0.8,
+                template_start_time_s=-0.6,
+                template_peak_offset_ms=0.0,
+                snr_crop_applied_s=4.0,
+            )
+            for det in ("H1", "L1")
+        }
+        timing = rg.evaluate_detector_timing(cfg.reference_gps, cfg.reference_gps, cfg.reference_gps)
+        results = rg.build_results_payload(analyses, timing, cfg, [])
+        metadata = rg.build_metadata_payload(analyses, cfg)
+        report = rg.render_recovery_report(results, metadata)
+
+        tpl = results["template"]
+        self.assertEqual(tpl["mass_frame"], "source")
+        self.assertAlmostEqual(tpl["source_mass1_solar"], 36.0)
+        self.assertAlmostEqual(tpl["source_mass2_solar"], 29.0)
+        self.assertAlmostEqual(tpl["assumed_redshift"], 0.09)
+        self.assertAlmostEqual(tpl["detector_mass1_solar"], 39.24)
+        self.assertAlmostEqual(tpl["detector_mass2_solar"], 31.61)
+        self.assertEqual(tpl["conversion_formula"], "m_detector = m_source * (1 + z)")
+        self.assertIn("mass_conversion", metadata)
+        self.assertIn("39.24", report)
+        self.assertIn("31.61", report)
+        self.assertIn("m_detector = m_source * (1 + z)", report)
+        self.assertIn("illustrative assumption", report)
+
+
 if __name__ == "__main__":
     unittest.main()
